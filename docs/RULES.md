@@ -4,14 +4,86 @@ See also: [Specification](SPEC.md) · [Implementation plan](IMPLEMENTATION_PLAN.
 
 Code decides how Margaret feels, and the LLM only puts that into words. The numbers are starting values for a trainer to confirm.
 
-## Build rules
+## Engineering rules
 
-1. The state engine is pure TypeScript with no network calls, and every rule has a unit test.
-2. Validate every model output against a schema. Retry once, then fail safely.
-3. Keep prompts in versioned files and rerun the labelled lines after any change.
-4. Keep scenario facts and thresholds in JSON, not in code.
-5. API keys stay on the server.
-6. Finish a stage's exit test before starting the next.
+### Architecture
+
+Dependencies point inward. The domain knows nothing about HTTP, databases or vendors.
+
+| Layer | Location | May import |
+|---|---|---|
+| Contracts (types, schemas, ports) | `packages/shared` | schema library only |
+| Domain (state, unlocks, endings) | `packages/engine` | `shared` |
+| Vendor adapters (LLM, STT, TTS) | `packages/ai` | `shared`, vendor SDKs |
+| Application (use cases) | `apps/api/src/application` | `shared`, `engine` |
+| Delivery and persistence | `apps/api/src/{http,db}` | application, `shared` |
+| UI | `apps/web` | `shared` |
+
+Only `apps/api/src/main.ts` creates concrete classes and wires them together.
+
+### Ports
+
+```ts
+export interface SafetyGate { check(text: string): Promise<'safe' | 'distress' | 'unsure'>; }
+export interface TurnAnalyser { analyse(text: string, history: Turn[]): Promise<TurnLabels>; }
+export interface PersonaWriter { reply(ctx: PersonaContext): Promise<string>; }
+export interface SpeechToText { transcribe(audio: Uint8Array): Promise<string>; }
+export interface TextToSpeech { speak(text: string): Promise<Uint8Array>; }
+export interface SessionRepository {
+  find(id: SessionId): Promise<Session | null>;
+  save(session: Session): Promise<void>;
+}
+```
+
+### Low-level design
+
+1. One reason to change per module. `SubmitTurn` orchestrates and contains no scoring or state maths.
+2. Depend on ports, inject through constructors, and keep no global singletons.
+3. Keep ports small. Every implementation, including test fakes, honours the same contract.
+4. Add behaviour by adding a rule or adapter, not by growing a `switch`.
+5. Domain functions are pure: `(state, labels, scenario) => { state, events }`. Never mutate inputs.
+6. Model session status as a discriminated union with one transition function. Reject illegal transitions.
+7. Prefer composition to inheritance.
+
+| Pattern | Use it for |
+|---|---|
+| State machine | Session lifecycle |
+| Strategy (ordered list) | State effects and ending rules |
+| Adapter | Each vendor |
+| Repository | Database access |
+
+Add any other pattern only when a second real case needs it.
+
+### Code
+
+- TypeScript strict mode. No `any`, no non-null `!`, no unchecked casts.
+- Parse all outside input (HTTP, model output, scenario files, environment) with a schema.
+- Return typed results for expected failures. Throw only for bugs and infrastructure errors.
+- Every external call has a timeout and at most one retry. A failed safety check counts as `unsure`.
+- Use branded ids (`SessionId`, `StudentId`) and inject the clock.
+- Functions stay near 40 lines and take at most 3 parameters.
+
+### Concurrency and data
+
+- One turn at a time per session. Reject a second with HTTP 409.
+- Each turn has a client-made id, so a retry is not applied twice.
+- Save the turn and new state in one transaction.
+- Check ownership on every session read.
+
+### Testing
+
+- Domain: a unit test per rule and per transition, including boundaries.
+- Application: use fakes for every port.
+- Adapters: contract tests, with live calls kept out of normal CI.
+- Prompts: run the labelled lines after every change. Any missed distress line fails the build.
+
+### Logging
+
+Log session id, turn id, latency and token counts. Never log transcripts, audio or keys.
+
+### Done means
+
+Types, lint and tests pass, the stage's exit test passes, and docs match behaviour.
 
 ## Margaret rules
 
